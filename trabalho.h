@@ -3,31 +3,34 @@
 
 /*
 ===============================================================================
-MAPA NUMERADO DO FLUXO GERAL DO T1
+MAPA NUMERADO DO FLUXO GERAL DO T2
 ===============================================================================
 
-Use estes numeros para acompanhar os comentarios dos outros arquivos.
-
-ETAPA 01 - Simulador prepara sinais e cria os canais de comunicacao.
-ETAPA 02 - Simulador cria A1...A6; cada filho nasce parado com SIGSTOP.
-ETAPA 03 - Simulador cria KernelSim e entrega pipes e PIDs das Applications.
-ETAPA 04 - KernelSim monta os PCBs e libera a primeira Application por RR.
+ETAPA 01 - Simulador prepara sinais, canais e le a politica de substituicao.
+ETAPA 02 - Simulador cria A1...A5; cada filho nasce parado com SIGSTOP.
+ETAPA 03 - Simulador cria KernelSim e entrega pipes, PIDs e a politica.
+ETAPA 04 - KernelSim monta os PCBs, inicia a memoria virtual e libera a
+           primeira Application por Round Robin.
 ETAPA 05 - Simulador cria InterController.
-ETAPA 06 - Application incrementa PC e envia seu CONTEXTO ao KernelSim.
-ETAPA 07 - Application pode pedir SEND ou RECV.
-ETAPA 08 - KernelSim coloca a syscall na FIFO, bloqueia o processo e escalona.
-ETAPA 09 - InterController gera IRQ0, IRQ1 e IRQ2.
-ETAPA 10 - IRQ0 faz o KernelSim executar a troca do Round Robin.
-ETAPA 11 - IRQ1/IRQ2 concluem RECV/SEND usando os buffers simulados.
-ETAPA 12 - Application recebe a resposta, restaura PC/N e continua.
-ETAPA 13 - Ctrl+Z pausa, mostra os PCBs e depois pode retomar a simulacao.
-ETAPA 14 - Ao atingir o limite, Application envia FIM.
-ETAPA 15 - KernelSim marca a Application como TERMINADO e confirma o fim.
+ETAPA 06 - Application incrementa PC e envia seu CONTEXTO (PC e mem).
+ETAPA 07 - Application pode trocar de pagina (ACESSO) e/ou pedir E/S em
+           D1 ou D2 (SYSCALL).
+ETAPA 08 - KernelSim traduz o ACESSO: hit, page fault com quadro livre ou
+           page fault com substituicao (requisicao entra na Sw_Queue).
+ETAPA 09 - KernelSim bloqueia a SYSCALL na fila do dispositivo (D1/D2).
+ETAPA 10 - InterController gera IRQ0, IRQ1, IRQ2 e IRQ3.
+ETAPA 11 - IRQ0: Round Robin (e zera periodicamente os bits R).
+ETAPA 12 - IRQ1/IRQ2 concluem E/S em D1/D2. IRQ3 conclui (ou adia, se o
+           quadro vitima estava sujo) a paginacao.
+ETAPA 13 - Application recebe a resposta e continua.
+ETAPA 14 - Ctrl+Z pausa, mostra processos, memoria e filas; outro Ctrl+Z retoma.
+ETAPA 15 - Ao atingir o limite, Application envia FIM; KernelSim marca
+           TERMINADO, libera seus quadros e confirma.
 ETAPA 16 - Simulador recolhe Applications encerradas usando waitpid.
 ETAPA 17 - Ctrl+C encerra KernelSim, InterController e filhos restantes.
 
-Observacao: Testes.c nao e uma nova etapa do fluxo normal. Ele apenas inicia o
-mesmo sistema com configuracoes controladas para exercitar essas etapas.
+Testes.c nao e uma etapa do fluxo normal: apenas inicia o mesmo sistema com
+configuracoes controladas.
 ===============================================================================
 */
 
@@ -36,102 +39,87 @@ mesmo sistema com configuracoes controladas para exercitar essas etapas.
 trabalho.h
 ===============================================================================
 
-Este arquivo reune as definicoes compartilhadas pelos quatro programas do
-simulador. Ele funciona como o "vocabulário comum" do sistema.
+Definicoes compartilhadas pelos programas do simulador.
 
-Visao geral dos modulos:
+Modulos:
 - Simulador.c: cria todos os processos, controla Ctrl+Z/Ctrl+C e mostra estados.
-- KernelSim.c: faz o Round Robin, controla bloqueios, filas e pipes simulados.
-- InterController.c: gera as interrupcoes IRQ0, IRQ1 e IRQ2.
-- Application.c: codigo executado por A1...A6.
-- Testes.c: executa o Simulador em cenarios controlados.
+- KernelSim.c: Round Robin, bloqueios, filas D1/D2 e tratamento das IRQs.
+- Memoria.c/.h: gerente de memoria virtual usado pelo KernelSim (RAM, tabelas
+  de paginas, Sw_Queue e algoritmos de substituicao).
+- InterController.c: gera as interrupcoes IRQ0, IRQ1, IRQ2 e IRQ3.
+- Application.c: codigo executado por A1...A5.
+- Testes.c / TesteMemoria.c: testes de integracao e teste das rotinas de
+  substituicao.
 
-Comunicacao:
-- Existem pipes REAIS do Unix entre os programas acima.
-- Os tres pipes bidirecionais pedidos no trabalho sao SIMULADOS pelo KernelSim
-  usando seis buffers de inteiros: um buffer para cada sentido de comunicacao.
-
-Funcoes auxiliares que aparecem no projeto:
-- atoi: converte texto para int. Ex.: "3" -> 3.
-- atol: converte texto para long, usado para recuperar PID.
-- snprintf: monta texto dentro de um vetor de char.
-- rand: gera numeros pseudoaleatorios.
-- getenv/setenv: leem/criam variaveis de ambiente usadas nos testes.
-- sig_atomic_t: tipo indicado para variaveis alteradas por tratadores de sinal.
+Comunicacao: pipes REAIS do Unix entre os programas acima.
 ===============================================================================
 */
 
 /* Quantidade de aplicacoes e numero normal de iteracoes de cada uma. */
-enum { TOTAL = 6, MAX = 5000 };
+enum { TOTAL = 5, MAX = 5000 };
+
+/* Memoria virtual: 32 quadros na RAM e 16 paginas virtuais por processo. */
+enum { NUM_QUADROS = 32, NUM_PAGINAS = 16 };
 
 /*
 Tipos de mensagem enviados pela pipe principal de controle.
-IRQ       -> interrupcao enviada pelo InterController.
-PEDIDO    -> pedido de SEND ou RECV feito por uma Application.
-CONTEXTO  -> atualizacao de PC e N de uma Application.
+IRQ       -> interrupcao enviada pelo InterController (campo irq).
+ACESSO    -> access(mem, op): a Application passou a usar outra pagina.
+SYSCALL   -> pedido de E/S em D1 ou D2.
+CONTEXTO  -> atualizacao de PC e mem de uma Application.
 FIM       -> aviso de que a Application terminou.
-PAUSAR    -> inicia a pausa da simulacao.
-MOSTRAR   -> pede a fotografia definitiva dos processos pausados.
-RETOMAR   -> continua a execucao.
+PAUSAR/MOSTRAR/RETOMAR -> controle do Ctrl+Z.
 */
-enum { IRQ = 1, PEDIDO, CONTEXTO, FIM, PAUSAR, MOSTRAR, RETOMAR };
+enum { IRQ = 1, ACESSO, SYSCALL, CONTEXTO, FIM, PAUSAR, MOSTRAR, RETOMAR };
 
-/* Operacao associada a syscall simulada ou a interrupcao correspondente. */
-enum { NENHUMA, RECEBER, ENVIAR };
+/* IRQ0 = time slice, IRQ1 = fim de E/S em D1, IRQ2 = D2, IRQ3 = swap. */
+enum { IRQ0, IRQ1, IRQ2, IRQ3 };
 
-/*
-Endereco LOGICO usado na syscall simulada:
-SEND envia o PC; RECV recebe o valor em N.
-Nao sao ponteiros reais entre processos diferentes.
-*/
-enum { SEM_ENDERECO, END_PC, END_N };
+/* Dispositivos. SWAP so aparece como motivo de bloqueio (page fault). */
+enum { SEM_DISP, D1, D2, SWAP };
+
+/* Operacoes: leitura, escrita e execucao (esta ultima so em syscalls). */
+enum { NENHUMA, OP_R, OP_W, OP_X };
 
 /* Estados usados no PCB simulado de cada Application. */
 enum { PRONTO, EXECUTANDO, BLOQUEADO, TERMINADO };
 
-/*
-Mensagem enviada pela pipe principal.
-Nem todos os campos sao usados em todos os tipos de mensagem.
-*/
+/* Mensagem enviada pela pipe principal (nem todos os campos sao usados). */
 typedef struct {
     int tipo;
     int id;
-    int op;
+    int irq;    /* IRQ0..IRQ3 (tipo IRQ) */
+    int op;     /* OP_R/OP_W/OP_X */
+    int disp;   /* D1 ou D2 (tipo SYSCALL) */
     int pc;
-    int n;
-    int endereco;
+    int mem;    /* pagina virtual atual/acessada */
 } Mensagem;
 
 /*
 Resposta do KernelSim para uma Application.
-A resposta libera a Application que estava esperando uma syscall ou o termino.
+"tipo" e o tipo da mensagem respondida (ACESSO, SYSCALL ou FIM).
 */
 typedef struct {
-    int op;
+    int tipo;
     int pc;
-    int n;
+    int mem;
 } Resposta;
 
-/*
-PCB simplificado de uma Application.
-Guarda exatamente as informacoes que o KernelSim precisa para escalonar,
-mostrar o estado do processo e representar o contexto pedido no trabalho.
-*/
+/* PCB simplificado de uma Application. */
 typedef struct {
-    pid_t pid;       /* PID real do processo Unix. */
-    int pc;          /* Program Counter simulado. */
-    int n;           /* Ultimo valor recebido do parceiro. */
-    int estado;      /* PRONTO, EXECUTANDO, BLOQUEADO ou TERMINADO. */
-    int op;          /* SEND/RECV pendente, se houver. */
-    int endereco;    /* END_PC ou END_N durante uma syscall. */
-    int leituras;    /* Quantas operacoes RECV ja foram concluidas. */
-    int escritas;    /* Quantas operacoes SEND ja foram concluidas. */
+    pid_t pid;          /* PID real do processo Unix. */
+    int pc;             /* Program Counter simulado. */
+    int mem;            /* Ultima pagina virtual acessada. */
+    int estado;         /* PRONTO, EXECUTANDO, BLOQUEADO ou TERMINADO. */
+    int disp;           /* D1, D2 ou SWAP enquanto bloqueado. */
+    int op;             /* Operacao pendente (syscall ou access). */
+    int acessos_d1;     /* E/S em D1 ja concluidas. */
+    int acessos_d2;     /* E/S em D2 ja concluidas. */
+    int page_faults;    /* Page faults causados pelo processo. */
+    int faltas_duplas;  /* Page faults que precisaram de 2 IRQ3. */
 } Processo;
 
-/*
-Fotografia enviada pelo KernelSim ao Simulador quando Ctrl+Z e usado.
-"atual" guarda o indice (0..5) da Application que estava usando a CPU.
-*/
+/* Fotografia enviada ao Simulador no Ctrl+Z. "atual" e o indice (0..4) da CPU. */
 typedef struct {
     int fase;
     int atual;

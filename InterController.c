@@ -9,19 +9,24 @@ InterController.c
 
 Representa o controlador de interrupcoes do trabalho.
 
-A cada ciclo:
+A cada ciclo (500 ms):
 - sempre envia IRQ0, indicando fim do quantum do Round Robin;
-- com 10% de chance envia IRQ1, indicando fim de uma leitura (RECV);
-- com 5% de chance envia IRQ2, indicando fim de uma escrita (SEND).
+- com 10% de chance envia IRQ1, indicando fim de E/S em D1;
+- com 5% de chance envia IRQ2, indicando fim de E/S em D2;
+- com 50% de chance envia IRQ3, indicando fim de uma operacao do disco de swap.
 
-Na implementacao:
-- m.op = NENHUMA  -> IRQ0
-- m.op = RECEBER  -> IRQ1
-- m.op = ENVIAR   -> IRQ2
-
+O numero da interrupcao viaja no campo m.irq.
 O processo roda em loop ate a pipe ser fechada pelo restante do sistema.
 ===============================================================================
 */
+
+/* Envia uma interrupcao ao KernelSim. Devolve 0 se a pipe foi fechada. */
+static int enviar(int controle, int irq) {
+    Mensagem m = {0};
+    m.tipo = IRQ;
+    m.irq = irq;
+    return write(controle, &m, sizeof m) == sizeof m;
+}
 
 int main(int argc, char *argv[]) {
     /*
@@ -33,50 +38,29 @@ int main(int argc, char *argv[]) {
 
     int controle = atoi(argv[1]);
 
+    /* Periodo entre rodadas: 500 ms (TESTE_TICK_MS permite encurtar nos testes). */
+    useconds_t espera = 500000;
+    if (getenv("TESTE_TICK_MS") != NULL)
+        espera = (useconds_t)atoi(getenv("TESTE_TICK_MS")) * 1000;
+
     /*
-    [ETAPA 09] GERACAO DAS INTERRUPCOES
-    Este loop e o ponto exato em que surgem IRQ0, IRQ1 e IRQ2.
-    - IRQ0: sempre, depois do sleep.
-    - IRQ1: RECEBER, normalmente com 10% de chance.
-    - IRQ2: ENVIAR, normalmente com 5% de chance.
+    [ETAPA 10] GERACAO DAS INTERRUPCOES
+    Este loop e o ponto exato em que surgem IRQ0, IRQ1, IRQ2 e IRQ3.
+    Nos testes, TESTE_AUTO faz IRQ1, IRQ2 e IRQ3 acontecerem em todo ciclo
+    para o teste nao depender de sorte.
     */
+    int automatico = getenv("TESTE_AUTO") != NULL;
     while (1) {
-        /*
-        Espera entre duas rodadas de interrupcoes.
-        Foi adotado 1 segundo para usar apenas sleep().
-        */
-        sleep(1);
+        usleep(espera);
 
-        /* IRQ0: sempre ocorre e provoca uma nova decisao de escalonamento. */
-        Mensagem m = {0};
-        m.tipo = IRQ;
-        m.op = NENHUMA;
-
-        if (write(controle, &m, sizeof m) != sizeof m)
+        if (!enviar(controle, IRQ0))
             break;
-
-        /*
-        IRQ1: termina o primeiro RECV da fila correspondente.
-        Nos testes, TESTE_AUTO faz a interrupcao acontecer em todo ciclo
-        para o teste nao depender de sorte.
-        */
-        if (getenv("TESTE_AUTO") != NULL || rand() % 100 < 10) {
-            m.op = RECEBER;
-
-            if (write(controle, &m, sizeof m) != sizeof m)
-                break;
-        }
-
-        /*
-        IRQ2: termina o primeiro SEND da fila correspondente.
-        A probabilidade normal e menor que a de leitura: 5%.
-        */
-        if (getenv("TESTE_AUTO") != NULL || rand() % 100 < 5) {
-            m.op = ENVIAR;
-
-            if (write(controle, &m, sizeof m) != sizeof m)
-                break;
-        }
+        if ((automatico || rand() % 100 < 10) && !enviar(controle, IRQ1))
+            break;
+        if ((automatico || rand() % 100 < 5) && !enviar(controle, IRQ2))
+            break;
+        if ((automatico || rand() % 100 < 50) && !enviar(controle, IRQ3))
+            break;
     }
 
     close(controle);

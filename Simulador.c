@@ -2,6 +2,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -14,7 +15,7 @@ Este e o programa principal executado pelo usuario.
 
 Responsabilidades:
 1. Criar as pipes reais usadas pelos processos.
-2. Criar A1...A6, KernelSim e InterController com fork/exec.
+2. Criar A1...A5, KernelSim e InterController com fork/exec.
 3. Tratar Ctrl+Z para pausar/retomar.
 4. Tratar Ctrl+C para encerrar.
 5. Recolher os processos filhos com waitpid.
@@ -42,7 +43,7 @@ estados   -> KernelSim envia fotografias; Simulador le.
 respostas -> uma pipe individual por Application.
 */
 int controle[2], estados[2], respostas[TOTAL][2];
-/* PIDs reais das seis Applications. */
+/* PIDs reais das cinco Applications. */
 pid_t filhos[TOTAL] = {0};
 pid_t kernel = 0;
 pid_t controlador = 0;
@@ -50,6 +51,8 @@ char texto_controle[20];
 char texto_resp[TOTAL][20];
 char texto_pid[TOTAL][24];
 int restantes = TOTAL;
+/* Politica de substituicao de paginas passada ao KernelSim: "local" ou "global". */
+char texto_alg[8] = "local";
 
 /* Ctrl+C: apenas marca que o loop principal deve terminar. */
 void ctrl_c(int sinal) {
@@ -82,21 +85,25 @@ void mostrar(Fotografia f) {
         char *cpu = "NAO";
         if (f.atual == i)
             cpu = "SIM";
-        printf("A%d PC=%d N=%d ESTADO=%s CPU=%s ", i + 1, p.pc, p.n, nomes[p.estado], cpu);
+        printf("A%d PC=%d MEM=%d ESTADO=%s CPU=%s ", i + 1, p.pc, p.mem, nomes[p.estado], cpu);
 
         if (p.estado == BLOQUEADO) {
-            char *operacao = "RECV";
-            char *endereco = "N";
-            if (p.op == ENVIAR)
-                operacao = "SEND";
-            if (p.endereco == END_PC)
-                endereco = "PC";
-            printf("PIPE=%d OPERACAO=%s ENDERECO=%s ", i / 2 + 1, operacao, endereco);
+            char operacao = 'X';
+            if (p.op == OP_R)
+                operacao = 'R';
+            if (p.op == OP_W)
+                operacao = 'W';
+            if (p.disp == SWAP)
+                printf("DISPOSITIVO=SWAP OPERACAO=%c PAGINA=%d ", operacao, p.mem);
+            else
+                printf("DISPOSITIVO=D%d OPERACAO=%c ", p.disp, operacao);
         }
         char *terminado = "NAO";
         if (p.estado == TERMINADO)
             terminado = "SIM";
-        printf("LEITURAS=%d ESCRITAS=%d TERMINADO=%s\n", p.leituras, p.escritas, terminado);
+        printf("TERMINADO=%s\n", terminado);
+        printf("    ACESSOS_D1=%d ACESSOS_D2=%d PAGE_FAULTS=%d FALTAS_COM_2_IRQ3=%d\n",
+               p.acessos_d1, p.acessos_d2, p.page_faults, p.faltas_duplas);
     }
 }
 
@@ -107,14 +114,14 @@ Se ainda nao estava parado:
 1. Para o InterController, evitando novas IRQs.
 2. Pede PAUSAR ao KernelSim.
 3. Confirma que a Application que usava a CPU parou.
-4. Pede MOSTRAR e imprime os PCBs.
+4. Pede MOSTRAR (o KernelSim mostra filas e memoria) e imprime os PCBs.
 
 Se ja estava parado:
 1. Envia RETOMAR.
 2. Libera novamente o InterController.
 */
 /*
-[ETAPA 13] PAUSA E RETOMADA COM CTRL+Z
+[ETAPA 14] PAUSA E RETOMADA COM CTRL+Z
 Aqui o Simulador para o InterController, pede PAUSAR/MOSTRAR ao KernelSim e
 recebe uma Fotografia. Na segunda chamada, envia RETOMAR e libera o controlador.
 */
@@ -177,7 +184,7 @@ int criar_canais(void) {
 }
 
 /*
-Cria A1...A6.
+Cria A1...A5.
 
 Cada filho:
 - fecha os descritores que nao usa;
@@ -187,8 +194,8 @@ Cada filho:
 O pai guarda o PID de cada filho e espera confirmar o SIGSTOP inicial.
 */
 /*
-[ETAPA 02] CRIACAO DAS SEIS APPLICATIONS
-Este e o principal trecho da etapa 02. Cada fork cria A1...A6.
+[ETAPA 02] CRIACAO DAS CINCO APPLICATIONS
+Este e o principal trecho da etapa 02. Cada fork cria A1...A5.
 O filho executa raise(SIGSTOP) antes do execl, portanto so prossegue quando o
 KernelSim enviar SIGCONT.
 */
@@ -233,14 +240,15 @@ int criar_aplicacoes(void) {
 /*
 Cria o KernelSim e passa:
 - a leitura da pipe de controle;
-- as seis escritas das pipes de resposta;
-- os seis PIDs das Applications;
-- a escrita da pipe de fotografias.
+- as cinco escritas das pipes de resposta;
+- os cinco PIDs das Applications;
+- a escrita da pipe de fotografias;
+- a politica de substituicao de paginas (local ou global).
 */
 /*
 [ETAPA 03] CRIACAO DO KERNELSIM
 O fork cria o processo KernelSim. No execl sao passados a pipe de controle,
-as seis pipes de resposta, os seis PIDs e a pipe de fotografias.
+as cinco pipes de resposta, os cinco PIDs, a pipe de fotografias e a politica de substituicao.
 */
 int criar_kernel(void) {
     kernel = fork();
@@ -258,7 +266,18 @@ int criar_kernel(void) {
         char fd_controle[20], fd_estado[20];
         snprintf(fd_controle, sizeof fd_controle, "%d", controle[0]);
         snprintf(fd_estado, sizeof fd_estado, "%d", estados[1]);
-        execl("./KernelSim", "KernelSim", fd_controle, texto_resp[0], texto_resp[1], texto_resp[2], texto_resp[3], texto_resp[4], texto_resp[5], texto_pid[0], texto_pid[1], texto_pid[2], texto_pid[3], texto_pid[4], texto_pid[5], fd_estado, (char *)NULL);
+        char *args[5 + 2 * TOTAL];
+        int n = 0;
+        args[n++] = "KernelSim";
+        args[n++] = fd_controle;
+        for (int i = 0; i < TOTAL; i++)
+            args[n++] = texto_resp[i];
+        for (int i = 0; i < TOTAL; i++)
+            args[n++] = texto_pid[i];
+        args[n++] = fd_estado;
+        args[n++] = texto_alg;
+        args[n] = NULL;
+        execv("./KernelSim", args);
         exit(1);
     }
     return 1;
@@ -328,8 +347,8 @@ void finalizar(void) {
     }
 }
 
-/* Ponto de entrada do simulador. */
-int main(void) {
+/* Ponto de entrada do simulador. Uso: ./Simulador [local|global] */
+int main(int argc, char *argv[]) {
     /*
     [ETAPA 01] INICIALIZACAO DO SIMULADOR
     A execucao do sistema comeca aqui. O Simulador instala os tratadores de
@@ -337,6 +356,13 @@ int main(void) {
     */
     int erro = 0;
     int parado = 0;
+    if (argc > 1) {
+        if (strcmp(argv[1], "local") != 0 && strcmp(argv[1], "global") != 0) {
+            fprintf(stderr, "uso: %s [local|global]\n", argv[0]);
+            return 1;
+        }
+        snprintf(texto_alg, sizeof texto_alg, "%s", argv[1]);
+    }
     setbuf(stdout, NULL);
     /* Ctrl+C -> ctrl_c; Ctrl+Z -> ctrl_z. */
     signal(SIGINT, ctrl_c);
@@ -360,7 +386,7 @@ int main(void) {
             close(respostas[i][0]);
             close(respostas[i][1]);
         }
-        puts("PRONTO - Ctrl+Z pausa/retoma, Ctrl+C encerra");
+        printf("PRONTO (substituicao %s) - Ctrl+Z pausa/retoma, Ctrl+C encerra\n", texto_alg);
 
         /*
         Loop de supervisao:
