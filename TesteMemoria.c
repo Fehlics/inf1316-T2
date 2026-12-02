@@ -1,17 +1,6 @@
 #include "Memoria.h"
 #include <stdio.h>
 
-/*
-===============================================================================
-TesteMemoria.c
-===============================================================================
-Testa o gerente de memoria isoladamente (sem processos e sem sinais), em
-especial as duas rotinas de substituicao local_substitute e global_substitute.
-
-Compilacao: gcc -Wall -Wextra TesteMemoria.c Memoria.c -o TesteMemoria
-===============================================================================
-*/
-
 int falhas = 0;
 
 void confere(int condicao, const char *descricao) {
@@ -20,19 +9,16 @@ void confere(int condicao, const char *descricao) {
         falhas++;
 }
 
-/* Processo proc acessa as paginas de..ate; o "when" de cada uma e base + pagina. */
 void preencher(int proc, int de, int ate, int op, int base) {
     for (int pg = de; pg <= ate; pg++)
         mem_acesso(proc, pg, op, base + pg);
 }
 
-/* Zera todos os bits R. */
 void zerar_r(void) {
     for (int i = 0; i < PERIODO_R; i++)
         mem_tick();
 }
 
-/* RAM cheia: A1 com 15 paginas (op1), A2 com 16 (leitura) e A3 com 1 (when=50). */
 void encher_ram(int op_a1) {
     preencher(0, 0, 14, op_a1, 100);
     preencher(1, 0, 15, OP_R, 200);
@@ -53,14 +39,24 @@ int main(void) {
     puts("TESTE 2: local, vitima limpa");
     mem_init(SUBST_LOCAL);
     encher_ram(OP_R);
-    confere(local_substitute(0) == TP[0][0].frame, "R=0 e M=0: vence a pagina de menor when (pagina 0)");
+    confere(local_substitute(0) == TP[0][0].frame, "local (LRU): vence a pagina de menor when (pagina 0)");
     mem_acesso(0, 0, OP_R, 301);
-    confere(local_substitute(0) == TP[0][1].frame, "pagina 0 foi referenciada (R=1): agora a vitima e a pagina 1");
+    confere(local_substitute(0) == TP[0][1].frame, "pagina 0 foi acessada de novo (when maior): agora a vitima e a pagina 1");
     int vitima = local_substitute(0);
     confere(mem_acesso(0, 15, OP_R, 302) == ACESSO_FALTA_SWAP, "pagina 15 causa page fault com substituicao");
     confere(TP[0][1].valid == 0 && TP[0][15].frame == vitima, "vitima perdeu o quadro e a pagina 15 o recebeu");
     confere(mem_irq3() == 0, "vitima limpa: uma IRQ3 conclui a paginacao");
     confere(TP[0][15].valid == 1, "pagina 15 ficou valida");
+
+    puts("TESTE 2b: local (LRU) ignora o bit M; global (NRU) usa");
+    mem_init(SUBST_LOCAL);
+    mem_acesso(0, 0, OP_W, 100);
+    preencher(0, 1, 14, OP_R, 100);
+    preencher(1, 0, 15, OP_R, 200);
+    mem_acesso(2, 0, OP_R, 50);
+    zerar_r();
+    confere(local_substitute(0) == TP[0][0].frame, "local: vence a pagina mais antiga, mesmo suja");
+    confere(global_substitute() == TP[2][0].frame, "global: prefere a pagina limpa de outro processo");
 
     puts("TESTE 3: local, vitima suja (duas IRQ3)");
     mem_init(SUBST_LOCAL);
@@ -75,8 +71,8 @@ int main(void) {
     puts("TESTE 4: global rouba quadro mais barato de outro processo");
     mem_init(SUBST_GLOBAL);
     encher_ram(OP_W);
-    confere(global_substitute(0) == TP[2][0].frame, "vence a pagina limpa de menor when (A3, pagina 0)");
-    confere(local_substitute(0) != global_substitute(0), "local e global escolhem quadros diferentes");
+    confere(global_substitute() == TP[2][0].frame, "vence a pagina limpa de menor when (A3, pagina 0)");
+    confere(local_substitute(0) != global_substitute(), "local e global escolhem quadros diferentes");
     mem_acesso(0, 15, OP_R, 300);
     confere(TP[2][0].valid == 0, "A3 perdeu a pagina");
     confere(mem_faltas_duplas(0) == 0, "vitima limpa: falta simples");

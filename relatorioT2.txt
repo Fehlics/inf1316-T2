@@ -1,0 +1,117 @@
+INF1316 — SISTEMAS OPERACIONAIS
+RELATÓRIO - T2
+
+Aluno: Gabriel Félix de Farias Bereicoa
+Matrícula: 2510619
+Turma: 3WB
+Professor: Markus Endler
+Monitor: Luan Gibson
+
+- Obs: Os programas foram compilados e executados em ambiente Linux (acabou minha cota de uso de Codespaces no GitHub)
+
+--- Adicionando gerenciamento de memória virtual ao simulador de processos do T1 ---
+
+1.Introdução:
+
+O T2 estende o simulador do T1 com memória virtual. As cinco aplicações (A1 a A5) têm 16 páginas virtuais cada e disputam uma RAM de 32 quadros, gerenciada pelo KernelSim. Quando uma aplicação passa a usar outra página, o KernelSim verifica se ela está na RAM (hit) ou não (page fault). O page fault é resolvido com um quadro livre ou com a substituição de uma página (política local ou global).
+
+As pipes simuladas entre pares de aplicações do T1 (SEND/RECV, buffers e a variável N) foram removidas. No lugar delas, as aplicações fazem chamadas de E/S nos dispositivos D1 e D2, como pede o enunciado do T2.
+
+2.Organização do projeto:
+
+- Simulador.c: programa principal. Cria as cinco aplicações, o KernelSim e o InterController, trata Ctrl+Z e Ctrl+C. Recebe a política de substituição como argumento (./Simulador local|global).
+- KernelSim.c: núcleo. Round Robin, filas FIFO de D1 e D2, tratamento das IRQ0 a IRQ3 e das mensagens das aplicações. Usa o módulo de memória para tratar cada acesso a página.
+- Memoria.c / Memoria.h (novos): gerente de memória virtual dentro do KernelSim. Contém RAM[32], RAM_free[32], as tabelas de páginas TP, a Sw_Queue e as duas rotinas de substituição.
+- InterController.c: gera IRQ0, IRQ1, IRQ2 e a nova IRQ3.
+- Application.c: código de A1 a A5, com a variável mem (página atual, 0 a 15).
+- trabalho.h: constantes e estruturas comuns.
+- Testes.c: testes de integração e comparação das duas políticas.
+- TesteMemoria.c (novo): testa o gerente de memória isoladamente, em especial local_substitute e global_substitute.
+
+O Simulador cria sete processos filhos: as cinco aplicações, o KernelSim e o InterController.
+
+Encapsulamento do gerente de memória: todas as estruturas de memória virtual (RAM, RAM_free, TP e Sw_Queue) e as duas rotinas de substituição ficam em Memoria.c. O KernelSim não acessa essas estruturas diretamente; ele só chama as funções de Memoria.h: mem_init (inicialização), mem_acesso (trata um access), mem_irq3 (trata uma IRQ3), mem_tick (a cada IRQ0, para zerar os bits R), mem_liberar (processo terminou), mem_mostrar (estado no Ctrl+Z), mem_page_faults e mem_faltas_duplas (contadores). Assim, trocar a política ou a estrutura da memória não exige mexer no escalonamento do KernelSim.
+
+3.Aplicações, interrupções e chamadas de sistema:
+
+Cada aplicação executa 5000 (MAX) iterações. Em cada uma, incrementa o PC, informa PC e mem ao KernelSim, espera 1 segundo e então:
+- com 30% de chance troca de página (mem = rand() % 16) e informa access(mem, op), com op = R se mem for ímpar e W se for par;
+- com 15% de chance pede uma syscall de E/S em D1 ou D2 (escolhido aleatoriamente), com operação R, W ou X.
+
+A página inicial também é tratada como um primeiro access. A semente de rand() é o id da aplicação, para as cinco gerarem sequências diferentes e as execuções poderem ser repetidas.
+
+O InterController gera, a cada 500 ms: IRQ0 (sempre, fim do time slice), IRQ1 (10%, fim de E/S em D1), IRQ2 (5%, fim de E/S em D2) e IRQ3 (50%, fim de uma operação do disco de swap).
+
+O KernelSim usa Round Robin com SIGSTOP e SIGCONT. Uma E/S em D1 ou D2 bloqueia a aplicação na fila do dispositivo; uma IRQ1 ou IRQ2 libera a primeira da fila correspondente, e a interrupção é ignorada se a fila estiver vazia.
+
+4.Memória virtual:
+
+Estruturas (em Memoria.c):
+- RAM[32] e RAM_free[32]: para cada quadro, o processo dono, a página guardada e se está reservado (página ainda chegando do swap); RAM_free marca os quadros livres.
+- TP[5][16]: uma tabela de páginas por processo. Cada entrada guarda valid (página na RAM), frame (quadro), modify (bit M), when (PC do processo no acesso mais recente à página) e ref (bit R, usado pelo algoritmo NRU).
+- Sw_Queue: fila FIFO de requisições (processo, página, quadro e contador de espera) aguardando a IRQ3.
+
+Quando chega um access(mem, op), o KernelSim:
+1. envia SIGSTOP à aplicação;
+2. consulta TP[x][mem];
+3. se a página é válida (hit), atualiza R, M e when, responde e a aplicação continua (SIGCONT);
+4. se não é válida (page fault) e existe quadro livre, a página ocupa o quadro na hora e a aplicação continua, sem IRQ3;
+5. se não há quadro livre, a política de substituição escolhe um quadro vítima. A vítima perde a página (valid = 0), o quadro fica reservado para a nova página e a requisição entra no fim da Sw_Queue. A aplicação fica BLOQUEADA no swap.
+
+Tratamento da IRQ3: atende a requisição do início da Sw_Queue.
+- Vítima limpa (M = 0): a requisição nasce com contador 0, então uma única IRQ3 conclui a paginação.
+- Vítima suja (M = 1): a requisição nasce com contador 1 (é preciso "gravar" a vítima antes de ler a página nova). A primeira IRQ3 só decrementa o contador e a requisição volta ao fim da fila; a segunda conclui. Esses casos são contados como page faults que precisaram de duas IRQ3.
+- Ao concluir, a página fica válida e a aplicação volta a PRONTO. Se a fila estiver vazia, a IRQ3 é ignorada.
+
+Os quadros de um processo são liberados quando ele termina.
+
+5.Algoritmos de substituição:
+
+São dois algoritmos diferentes, um para cada rotina do enunciado:
+- local_substitute (LRU, Least Recently Used): considera só os quadros do próprio processo que gerou o page fault e escolhe a página de menor when, ou seja, a acessada há mais tempo (o when funciona como o contador de tempo do LRU). Não usa os bits R e M. Se o processo ainda não tem nenhum quadro, usa a global_substitute.
+- global_substitute (NRU, Not Recently Used, visto em aula): considera quadros de qualquer processo, ou seja, um processo pode "roubar" o quadro de outro. Cada página candidata recebe a classe 2*R + M (0: não referenciada e limpa; 1: não referenciada e modificada; 2: referenciada e limpa; 3: referenciada e modificada). Escolhe-se a página da menor classe e, em caso de empate, a de menor when. O bit R é ligado a cada acesso e zerado a cada 5 IRQ0.
+
+O bit M é usado pelo NRU para escolher a vítima e, nas duas políticas, para saber se a vítima está suja (duas IRQ3, seção 4).
+
+Quadros livres e quadros reservados (esperando o swap) nunca são escolhidos como vítima. A política é escolhida na execução: ./Simulador local ou ./Simulador global.
+
+6.Pausa e retomada:
+
+Ctrl+Z pausa o InterController e o KernelSim e mostra:
+- Estado do KernelSim: processo na CPU, D1_Queue, D2_Queue, os 32 quadros da RAM (dono, página, bits R e M, se está reservado), as páginas válidas de cada TP e a Sw_Queue.
+- Para cada aplicação: PC, mem (última página acessada), estado, se está na CPU, se estiver bloqueada o dispositivo (D1, D2 ou SWAP) e a operação, quantas E/S já concluiu em D1 e em D2, número de page faults, quantos precisaram de duas IRQ3 e se já terminou.
+
+Um novo Ctrl+Z retoma a simulação. Ctrl+C encerra tudo. Quando todas as aplicações terminam, o KernelSim imprime o resumo de page faults por processo e o total.
+
+7.Testes:
+
+- TesteMemoria (25 verificações, todas passam) testa as rotinas do gerente de memória isoladamente: quadro livre e hit, substituição local com LRU (menor when, ignorando o bit M), vítima suja com duas IRQ3, substituição global com NRU (que usa os bits R e M), IRQ3 com fila vazia e liberação de quadros.
+- Testes de integração (5 testes, todos passam): executa o Simulador com variáveis de ambiente que encurtam o tempo (TESTE_RAPIDO, TESTE_TICK_MS = 20 ms, TESTE_AUTO, TESTE_MAX, TESTE_OP) cobrindo cenários sem acessos de memória, apenas E/S, substituição local, substituição global e pausa com Ctrl+Z.
+- Teste longo (./Testes 5000): as cinco aplicações completam as 5000 iterações, com uma pausa no meio (cerca de 110 segundos), conferindo se a execução termina sem erros.
+- Teste de comparação (./Testes comparar): executa o simulador por meio de um script automatizado que dispara duas instâncias consecutivas com uma carga reduzida de 500 iterações por aplicação (utilizando modo rápido e parâmetros padronizados). A primeira execução utiliza a política local e a segunda utiliza a política global, verificando se ambas terminam com código de saída bem-sucedido (retorno 0) para validar o funcionamento de ambas as políticas sob a mesma carga.
+
+8.O que foi implementado e limitações:
+
+Implementado: tudo o que o enunciado pede (cinco aplicações com mem, access, syscalls em D1 e D2, IRQ3, RAM, RAM_free, TP, Sw_Queue com tratamento de página limpa e suja, os dois algoritmos de substituição (local com LRU e global com NRU), seleção da política, estado do kernel no Ctrl+Z, contagem de page faults e comparação de page faults entre as 2 políticas).
+
+Limitações e escolhas:
+- Não há partição de swap de verdade: só a espera pelas IRQ3 é simulada (como o enunciado indica).
+- Com quadro livre a aplicação continua na hora, sem esperar IRQ3 (como descrito no enunciado).
+- O campo when usa o PC de cada processo: na política local (LRU) a comparação é feita dentro de um mesmo processo, mas no desempate do NRU global ela é feita entre processos diferentes e só é aproximada.
+- Um hit não mostra mensagem, só page faults e conclusões de swap.
+- O período do InterController passou de 1 segundo (T1) para 500 ms, como o enunciado pede.
+
+9.Compilação e execução:
+
+$ gcc -Wall -Wextra Simulador.c -o Simulador
+$ gcc -Wall -Wextra KernelSim.c Memoria.c -o KernelSim
+$ gcc -Wall -Wextra InterController.c -o InterController
+$ gcc -Wall -Wextra Application.c -o Application
+$ gcc -Wall -Wextra Testes.c -o Testes
+$ gcc -Wall -Wextra TesteMemoria.c Memoria.c -o TesteMemoria
+
+$ ./Simulador local (ou global)
+$ ./Testes (cinco testes rápidos)
+$ ./Testes comparar (compara as duas políticas)
+$ ./Testes 5000 (teste longo com 5000 iterações)
+$ ./TesteMemoria (testa as rotinas de substituição)

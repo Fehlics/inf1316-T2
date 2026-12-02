@@ -2,35 +2,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/*
-===============================================================================
-Memoria.c - gerente de memoria virtual do KernelSim
-===============================================================================
-
-Fluxo de mem_acesso(proc, pagina, op, pc):
-1. Pagina valida na RAM            -> HIT (atualiza R, M e when).
-2. Pagina fora da RAM (page fault) -> procura quadro livre em RAM_free.
-   2a. Achou: a pagina ocupa o quadro na hora (sem IRQ3).
-   2b. Nao achou: a politica escolhe uma vitima (local/global_substitute), a
-       vitima perde o quadro e a requisicao entra no fim da Sw_Queue.
-       Se a vitima estava suja (M=1), a requisicao ganha espera=1, ou seja,
-       precisa de duas IRQ3 (uma para "salvar" a vitima e outra para ler).
-3. mem_irq3() trata uma IRQ3: atende o inicio da Sw_Queue. Com espera>0 a
-   requisicao volta para o fim da fila; com espera=0 a paginacao termina.
-
-Algoritmo de substituicao: NRU (Not Recently Used) com desempate por LRU.
-Classe de cada pagina = 2*R + M (0: R=0,M=0 ... 3: R=1,M=1). Escolhe-se a menor
-classe; no empate, a pagina com menor "when" (acessada ha mais tempo).
-- local_substitute : candidatas = quadros do proprio processo.
-- global_substitute: candidatas = quadros de qualquer processo.
-===============================================================================
-*/
-
 typedef struct {
     int proc;
     int pagina;
     int frame;
-    int espera;   /* IRQ3 extras necessarias antes de concluir */
+    int espera;
 } PedidoSwap;
 
 Quadro RAM[NUM_QUADROS];
@@ -38,7 +14,7 @@ int RAM_free[NUM_QUADROS];
 EntradaTP TP[TOTAL][NUM_PAGINAS];
 int mem_log = 1;
 
-static PedidoSwap sw[TOTAL];   /* Sw_Queue circular (no maximo um pedido por processo) */
+static PedidoSwap sw[TOTAL];
 static int sw_ini, sw_qtd;
 static int algoritmo_atual;
 static int ticks;
@@ -56,16 +32,10 @@ void mem_init(int algoritmo) {
     algoritmo_atual = algoritmo;
 }
 
-/*
-Escolhe o quadro vitima. Quadros livres ou reservados (pagina ainda sendo
-trazida do swap) nao podem ser vitimas.
-*/
-static int escolher(int proc, int somente_do_processo) {
+int global_substitute(void) {
     int melhor = -1;
     for (int f = 0; f < NUM_QUADROS; f++) {
         if (RAM_free[f] || RAM[f].reservado)
-            continue;
-        if (somente_do_processo && RAM[f].dono != proc)
             continue;
         if (melhor < 0) {
             melhor = f;
@@ -81,20 +51,17 @@ static int escolher(int proc, int somente_do_processo) {
     return melhor;
 }
 
-/*
-Politica local: so quadros do proprio processo. Se ele ainda nao tem nenhum
-quadro, usa a politica global como alternativa.
-*/
 int local_substitute(int proc) {
-    int f = escolher(proc, 1);
-    if (f < 0)
-        f = escolher(proc, 0);
-    return f;
-}
-
-/* Politica global: o processo pode "roubar" o quadro de qualquer outro. */
-int global_substitute(int proc) {
-    return escolher(proc, 0);
+    int melhor = -1;
+    for (int f = 0; f < NUM_QUADROS; f++) {
+        if (RAM_free[f] || RAM[f].reservado || RAM[f].dono != proc)
+            continue;
+        if (melhor < 0 || TP[proc][RAM[f].pagina].when < TP[proc][RAM[melhor].pagina].when)
+            melhor = f;
+    }
+    if (melhor < 0)
+        melhor = global_substitute();
+    return melhor;
 }
 
 int mem_acesso(int proc, int pagina, int op, int pc) {
@@ -127,8 +94,7 @@ int mem_acesso(int proc, int pagina, int op, int pc) {
         return ACESSO_FALTA_LIVRE;
     }
 
-    /* Nunca devolve -1: no maximo TOTAL quadros ficam reservados ao mesmo tempo. */
-    f = algoritmo_atual == SUBST_LOCAL ? local_substitute(proc) : global_substitute(proc);
+    f = algoritmo_atual == SUBST_LOCAL ? local_substitute(proc) : global_substitute();
 
     Quadro *q = &RAM[f];
     EntradaTP *vitima = &TP[q->dono][q->pagina];
@@ -148,10 +114,6 @@ int mem_acesso(int proc, int pagina, int op, int pc) {
     return ACESSO_FALTA_SWAP;
 }
 
-/*
-Trata uma IRQ3. Devolve o processo cuja paginacao terminou, ou -1 se a fila
-estava vazia ou a requisicao apenas voltou para o fim da Sw_Queue.
-*/
 int mem_irq3(void) {
     if (sw_qtd == 0)
         return -1;
@@ -174,7 +136,6 @@ int mem_irq3(void) {
     return r.proc;
 }
 
-/* Chamada a cada IRQ0: zera o bit R de todas as paginas a cada PERIODO_R ticks. */
 void mem_tick(void) {
     if (++ticks % PERIODO_R != 0)
         return;
@@ -183,7 +144,6 @@ void mem_tick(void) {
             TP[p][pg].ref = 0;
 }
 
-/* Libera os quadros de um processo que terminou. */
 void mem_liberar(int proc) {
     for (int f = 0; f < NUM_QUADROS; f++) {
         if (!RAM_free[f] && RAM[f].dono == proc && !RAM[f].reservado) {
@@ -201,7 +161,6 @@ int mem_faltas_duplas(int proc) {
     return faltas_duplas_cnt[proc];
 }
 
-/* Mostra a RAM, as tabelas de paginas e a Sw_Queue (usado no Ctrl+Z). */
 void mem_mostrar(void) {
     printf("--- RAM (%s) ---\n", algoritmo_atual == SUBST_LOCAL ? "politica LOCAL" : "politica GLOBAL");
     for (int f = 0; f < NUM_QUADROS; f++) {
